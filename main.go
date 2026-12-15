@@ -3,7 +3,8 @@
 // public client, compiled in (see auth.go).
 //
 // It makes only what the key needs, and reuses whatever is already there:
-//   - the project (yt-data-api-key-creation by default), no billing account;
+//   - the project, no billing account: by default the user's one named yt-data-api-key-creation, made with a
+//     random ID (yt-data-api-key-creation-12345) since project IDs are global across every account;
 //   - the YouTube Data API turned on in it;
 //   - one API key, restricted to the YouTube Data API.
 //
@@ -31,7 +32,7 @@ const (
 var projectIDPattern = regexp.MustCompile(`^[a-z][a-z0-9-]{4,28}[a-z0-9]$`)
 
 func main() {
-	project := flag.String("project", defaultProject, "ID of the Google Cloud project to use, made if it doesn't exist")
+	project := flag.String("project", "", "ID of the Google Cloud project to use, made if it doesn't exist (default: your project named "+defaultProject+", made with a random ID if there's none)")
 	keyName := flag.String("name", defaultKeyName, "display name of the API key, reused if a key with it exists")
 	noBrowser := flag.Bool("no-browser", false, "don't open the sign-in page, only print its address")
 	flag.Usage = func() {
@@ -41,7 +42,7 @@ func main() {
 	}
 	flag.Parse()
 
-	if !projectIDPattern.MatchString(*project) {
+	if *project != "" && !projectIDPattern.MatchString(*project) {
 		fatalf("%q isn't a valid project ID: 6 to 30 lowercase letters, digits or hyphens, starting with a letter and not ending with a hyphen", *project)
 	}
 

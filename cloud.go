@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"strings"
@@ -16,7 +17,12 @@ import (
 const (
 	youtubeService = "youtube.googleapis.com"
 	apiKeysService = "apikeys.googleapis.com"
+
+	// How many random IDs the default project tries: one is only taken when another project drew the same digits
+	projectIDAttempts = 5
 )
+
+var errProjectIDTaken = errors.New("project ID taken")
 
 // client calls the Google Cloud APIs as the signed-in user
 type client struct {
@@ -30,6 +36,9 @@ type client struct {
 
 	// Where the API Keys calls are billed once the API had to be turned on in the project (see apiKeysCall)
 	userProject string
+
+	// The random end of the default project's ID: digits only, so it can't spell a word IDs can't hold
+	projectIDSuffix func() string
 
 	pollInterval time.Duration
 	// How long an operation, or a change that has to reach every Google server, can take
@@ -45,14 +54,31 @@ func newClient(token string) *client {
 		apiKeys:         "https://apikeys.googleapis.com",
 		pollInterval:    time.Second,
 		timeout:         3 * time.Minute,
+		projectIDSuffix: func() string { return fmt.Sprintf("%05d", rand.IntN(100000)) },
 	}
 }
 
-// run makes whatever of the project, the YouTube Data API and the key is missing, and returns the key
-func (c *client) run(ctx context.Context, project, keyName string) (string, error) {
-	projectID, created, err := c.ensureProject(ctx, project)
+// run makes whatever of the project, the YouTube Data API and the key is missing, and returns the key.
+// With no project ID, the project is the default one (see ensureDefaultProject).
+func (c *client) run(ctx context.Context, project, keyName string) (_ string, err error) {
+	ensure := func() (string, bool, error) { return c.ensureProject(ctx, project) }
+	if project == "" {
+		ensure = func() (string, bool, error) { return c.ensureDefaultProject(ctx) }
+	}
+
+	projectID, created, err := ensure()
 	if err != nil {
 		return "", err
+	}
+
+	// The default project is found again by its name, and listing lags behind making a project: a run right after
+	// this one could miss it and make another
+	if project == "" && created {
+		defer func() {
+			if err != nil {
+				err = fmt.Errorf("%w\nProject %s was just made: run again with -project %s to use it", err, projectID, projectID)
+			}
+		}()
 	}
 
 	if err := c.ensureService(ctx, projectID, youtubeService, created); err != nil {
@@ -103,21 +129,65 @@ func (c *client) ensureProject(ctx context.Context, name string) (string, bool, 
 
 	logf("Creating project %s", name)
 
-	var op operation
-	body := map[string]any{"projectId": name, "name": name}
-	if err := c.do(ctx, http.MethodPost, c.resourceManager+"/v1/projects", body, &op, ""); err != nil {
-		if errors.As(err, &apiErr) && apiErr.HTTPStatus == http.StatusConflict {
+	if err := c.createProject(ctx, name, name); err != nil {
+		if errors.Is(err, errProjectIDTaken) {
 			return "", false, fmt.Errorf("the project ID %s is taken by another Google account (project IDs are global): pick another with -project", name)
 		}
 
 		return "", false, fmt.Errorf("can't create project %s: %w", name, err)
 	}
 
-	if _, err := c.wait(ctx, c.resourceManager+"/v1/", op, ""); err != nil {
-		return "", false, fmt.Errorf("can't create project %s: %w", name, err)
+	return name, true, nil
+}
+
+// ensureDefaultProject finds the user's project named defaultProject, or makes it. Every user's has that name, and
+// project IDs are global across every account, so it gets a random ID. It returns the project's ID and whether
+// it's new.
+func (c *client) ensureDefaultProject(ctx context.Context) (string, bool, error) {
+	named, err := c.findProjectByName(ctx, defaultProject)
+	if err != nil {
+		return "", false, fmt.Errorf("can't look for a project named %s: %w", defaultProject, err)
+	}
+	if named != "" {
+		logf("Using project %s, named %s", named, defaultProject)
+		return named, false, nil
 	}
 
-	return name, true, nil
+	for range projectIDAttempts {
+		id := defaultProject + "-" + c.projectIDSuffix()
+
+		logf("Creating project %s, named %s", id, defaultProject)
+
+		err := c.createProject(ctx, id, defaultProject)
+		if err == nil {
+			return id, true, nil
+		}
+		if !errors.Is(err, errProjectIDTaken) {
+			return "", false, fmt.Errorf("can't create project %s: %w", id, err)
+		}
+
+		logf("The project ID %s is taken, trying another", id)
+	}
+
+	return "", false, fmt.Errorf("can't create a project named %s: %d random IDs in a row were taken, pick one with -project", defaultProject, projectIDAttempts)
+}
+
+// createProject makes the project and waits for it. An ID that exists, the user's or another account's, is
+// errProjectIDTaken.
+func (c *client) createProject(ctx context.Context, id, name string) error {
+	var op operation
+	body := map[string]any{"projectId": id, "name": name}
+	if err := c.do(ctx, http.MethodPost, c.resourceManager+"/v1/projects", body, &op, ""); err != nil {
+		var apiErr *apiError
+		if errors.As(err, &apiErr) && apiErr.HTTPStatus == http.StatusConflict {
+			return errProjectIDTaken
+		}
+
+		return err
+	}
+
+	_, err := c.wait(ctx, c.resourceManager+"/v1/", op, "")
+	return err
 }
 
 // findProjectByName returns the ID of the user's active project with the name, or "" when there's none

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -22,12 +23,14 @@ type fakeCloud struct {
 	projectState  string // "" when the user has no project with the ID
 	projectID     string // the ID of the project used, testProject unless it's found by name
 	listed        []project
-	projectTaken  bool // another account has the ID
+	takenIDs      map[string]bool // other accounts' project IDs
+	lookedUp      bool            // the project was looked up by ID
 	services      map[string]bool
 	keys          []apiKey
 	apiKeysNeedOn bool // the API Keys API has to be on in the billed project
 
 	posts         []string
+	createdIDs    []string // the IDs projects were created with, taken or not
 	createKeyBody map[string]any
 	userProjects  []string
 }
@@ -82,6 +85,7 @@ func (f *fakeCloud) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	switch {
 	case path == "/v1/projects/"+testProject && r.Method == http.MethodGet:
+		f.lookedUp = true
 		if f.projectState == "" {
 			writeError(w, http.StatusForbidden, "PERMISSION_DENIED", "")
 			return
@@ -95,11 +99,13 @@ func (f *fakeCloud) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"projects": f.listed})
 
 	case path == "/v1/projects" && r.Method == http.MethodPost:
-		if f.projectTaken {
+		id, _ := body["projectId"].(string)
+		f.createdIDs = append(f.createdIDs, id)
+		if f.takenIDs[id] {
 			writeError(w, http.StatusConflict, "ALREADY_EXISTS", "")
 			return
 		}
-		if body["projectId"] != testProject || body["name"] != testProject {
+		if id != f.projectID || body["name"] != testProject {
 			f.t.Errorf("project created with %v", body)
 		}
 		f.projectState = "ACTIVE"
@@ -253,11 +259,114 @@ func TestUsesTheProjectWithTheName(t *testing.T) {
 
 func TestProjectIDOfAnotherAccount(t *testing.T) {
 	f := newFakeCloud(t)
-	f.projectTaken = true
+	f.takenIDs = map[string]bool{testProject: true}
 
 	_, err := f.client(t).run(context.Background(), testProject, defaultKeyName)
 	if err == nil || !strings.Contains(err.Error(), "taken by another Google account") {
 		t.Fatalf("error %v", err)
+	}
+}
+
+// suffixes makes the default project's IDs end with these, in turn
+func suffixes(c *client, s ...string) {
+	c.projectIDSuffix = func() string {
+		next := s[0]
+		s = s[1:]
+		return next
+	}
+}
+
+func TestDefaultProjectGetsARandomID(t *testing.T) {
+	f := newFakeCloud(t)
+	f.projectID = defaultProject + "-04217"
+	// The bare name is another account's, as it is for real
+	f.takenIDs = map[string]bool{defaultProject: true}
+	c := f.client(t)
+	suffixes(c, "04217")
+
+	key, err := c.run(context.Background(), "", defaultKeyName)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if key != "AIza-new" {
+		t.Errorf("key %q", key)
+	}
+	if len(f.createdIDs) != 1 || f.createdIDs[0] != f.projectID {
+		t.Errorf("projects created with IDs %v", f.createdIDs)
+	}
+	if f.lookedUp {
+		t.Error("the project was looked up by the bare name as an ID")
+	}
+	if !f.services[youtubeService] {
+		t.Error("the YouTube Data API wasn't turned on")
+	}
+}
+
+func TestDefaultProjectIDIsValid(t *testing.T) {
+	c := newClient("token")
+
+	for range 100 {
+		if id := defaultProject + "-" + c.projectIDSuffix(); !projectIDPattern.MatchString(id) {
+			t.Fatalf("%q isn't a valid project ID", id)
+		}
+	}
+}
+
+func TestDefaultProjectFoundByName(t *testing.T) {
+	f := newFakeCloud(t)
+	f.projectID = defaultProject + "-81530"
+	f.listed = []project{{ProjectID: f.projectID, Name: defaultProject, LifecycleState: "ACTIVE"}}
+	f.services[youtubeService] = true
+	f.keys = []apiKey{{Name: "projects/" + f.projectID + "/locations/global/keys/mine", DisplayName: defaultKeyName}}
+
+	key, err := f.client(t).run(context.Background(), "", defaultKeyName)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if key != "AIza-mine" {
+		t.Errorf("key %q", key)
+	}
+	if len(f.posts) != 0 {
+		t.Errorf("made %v", f.posts)
+	}
+}
+
+func TestDefaultProjectTriesAnotherIDWhenTaken(t *testing.T) {
+	f := newFakeCloud(t)
+	f.projectID = defaultProject + "-00002"
+	f.takenIDs = map[string]bool{defaultProject + "-00001": true}
+	c := f.client(t)
+	suffixes(c, "00001", "00002")
+
+	if _, err := c.run(context.Background(), "", defaultKeyName); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(f.createdIDs) != 2 || f.createdIDs[1] != f.projectID {
+		t.Errorf("projects created with IDs %v", f.createdIDs)
+	}
+}
+
+func TestDefaultProjectGivesUpAfterTakenIDs(t *testing.T) {
+	f := newFakeCloud(t)
+	f.takenIDs = map[string]bool{}
+	var s []string
+	for i := range projectIDAttempts {
+		suffix := fmt.Sprintf("%05d", i)
+		s = append(s, suffix)
+		f.takenIDs[defaultProject+"-"+suffix] = true
+	}
+	c := f.client(t)
+	suffixes(c, s...)
+
+	_, err := c.run(context.Background(), "", defaultKeyName)
+	if err == nil || !strings.Contains(err.Error(), "pick one with -project") {
+		t.Fatalf("error %v", err)
+	}
+	if len(f.createdIDs) != projectIDAttempts {
+		t.Errorf("projects created with IDs %v", f.createdIDs)
 	}
 }
 
